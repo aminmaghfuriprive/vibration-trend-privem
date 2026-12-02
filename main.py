@@ -356,3 +356,213 @@ def classify(ts, vs):
         label = "step_stable"
     else:
         label = "sustained_rise"
+
+    # ---- onset: first 3-reading median above baseline + 0.08 dex -------
+    # searched from one bin before the first departure bin; the next triple
+    # must also exceed it (a lone cycle peak / brief transient must not
+    # trigger). The trigger triple starts at the last pre-change reading.
+    def onset_cross():
+        thr = b0 + 0.08
+        start_t = prof[max(0, first_dep_i - 1)][0] if first_dep_i < len(prof) \
+            else ct[0]
+        start = next((i for i in range(nc) if ct[i] >= start_t), 0)
+        for k in range(start, nc - 2):
+            if median(cy[k:k + 3]) > thr and median(cy[k + 1:k + 4]) > thr:
+                return k, start
+        return None, start
+
+    def strict_ok(k):
+        # the elevation must persist without dipping back: the next 5
+        # readings above baseline, and in the next 5 days the median stays
+        # above baseline with at most 2 readings below it (the trigger
+        # reading itself is pre-change, so it counts as one). A smooth cycle
+        # peak declines back below the line within days and fails this;
+        # a step or spike does not.
+        if k + 5 > nc:
+            return False
+        if median(cy[k:k + 5]) <= b0 + 0.08:
+            return False
+        ahead = [y for t, y in zip(ct, cy) if ct[k] <= t <= ct[k] + 5.0]
+        if len(ahead) < 2:
+            return True
+        below = sum(1 for y in ahead if y <= b0 + 0.08)
+        return median(ahead) > b0 + 0.08 and below <= 2
+
+    def hinge_local(tc):
+        # flat-then-linear fit over a short window around the crossing: a
+        # long window lets an accelerating rise pull tau early and a
+        # slowing rise pull it late; locally the hinge anchors the onset.
+        w0, w1 = tc - 15.0, tc + 12.0
+        reg2 = [j for j in range(nc) if w0 <= ct[j] <= w1]
+        if len(reg2) < 8:
+            return None
+        nr2 = len(reg2)
+        step = max(1, nr2 // 40)
+        best = None
+        for p in range(0, nr2, step):
+            if p < 3 or nr2 - p < 3:
+                continue
+            pre = subsample(reg2, 0, p, 40)
+            post = subsample(reg2, p, nr2, 40)
+            l1 = median([cy[j] for j in pre])
+            num = den = 0.0
+            for j in post:
+                d = ct[j] - ct[reg2[p]]
+                num += d * (cy[j] - l1)
+                den += d * d
+            s = max(0.0, num / den) if den > 0 else 0.0
+            tau = ct[reg2[p]]
+            loss = (sum(abs(cy[j] - l1) for j in pre)
+                    + sum(abs(cy[j] - (l1 + s * (ct[j] - tau)))
+                          for j in post)) / (len(pre) + len(post))
+            if best is None or loss < best[0]:
+                best = (loss, tau)
+        return best
+
+    k, start = onset_cross()
+    tau = None
+    onset = None
+    if label == "sustained_rise" and k is not None:
+        tc = ct[k]
+        hl = hinge_local(tc)
+        if hl is not None:
+            # the hinge may run early on a slowing rise; never trust it
+            # more than 7 days before the observed crossing
+            tau = max(hl[1], tc - 7.0)
+        else:
+            tau = tc
+        kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+        onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
+    elif k is not None:
+        # step / spike: first trigger that also passes the strict check
+        while k is not None and not strict_ok(k):
+            k = next((j for j in range(k + 1, nc - 2)
+                      if median(cy[j:j + 3]) > b0 + 0.08
+                      and median(cy[j + 1:j + 4]) > b0 + 0.08), None)
+        if k is not None and k + 1 < nc:
+            tau = ct[k]
+            onset = 0.5 * (ct[k] + ct[k + 1])
+        if (label == "step_stable" and tau is not None
+                and abs(tau - fs[1]) > 7.0):
+            # Cross-check trigger vs step fit: correlated (AR(1)) noise
+            # can wander above the threshold for days and fire the
+            # trigger long before the real step (probe step-corrnoise:
+            # trigger 34.57, fit 51.13, true onset 50.0), while the L1
+            # step fit — computed over the whole departure window — stays
+            # on the real change. When they disagree by more than 7 days
+            # the trigger is the unreliable one: re-anchor tau on the fit.
+            # Scoped to step_stable only (the fit model that defines the
+            # label); rise uses its own local hinge and spike onsets are
+            # left alone. The persistence + confirmation checks below
+            # still have to pass with the new tau, so a bad fit fails
+            # safe to no_change instead of a wrong step.
+            tau = fs[1]
+            kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+            onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
+    if tau is None:
+        tau = fs[1] if label != "sustained_rise" else fh[1]
+        kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+        onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
+
+    if label != "spike_recovery":
+        # persistence: the level after tau must stay above baseline, else
+        # the "departure" was a brief transient, not a change
+        post = [y for t, y in zip(ct, cy) if tau + 2.0 <= t <= tau + 25.0]
+        if len(post) < 4:
+            post = [y for t, y in zip(ct, cy) if t > tau][:8]
+        if not post or median(post) - b0 < 0.06:
+            return "no_change", None
+
+    # ---- confirmation criteria (active readings incl. glitches) ---------
+    pre_a = [t for t in at if t < tau]
+    post_a = [t for t in at if t >= tau]
+    confirmed = (len(pre_a) >= 6 and len(post_a) >= 7
+                 and pre_a and post_a
+                 and pre_a[-1] - pre_a[0] >= 10.0
+                 and post_a[-1] - post_a[0] >= 14.0)
+    if not confirmed:
+        return ("insufficient_data", None) if rule_c() else ("no_change", None)
+    if label == "spike_recovery":
+        # spike must show elevation and recovery in the post-onset group
+        post_y = [y for t, y in zip(ct, cy) if t >= tau]
+        if len(post_y) < 7 or max(post_y) - b0 < 0.12:
+            return "no_change", None
+        tail = median(post_y[len(post_y) // 2:])
+        # the tail must have fallen to below 60% of the peak excursion:
+        # a slow partial recovery still counts (its tail sits well below
+        # the peak), while a step misread as a spike keeps its tail near
+        # the peak. (Was 50%; a late partial spike whose tail is still
+        # ~55% of the peak is a genuine spike, not a step.)
+        if tail - b0 >= 0.6 * (max(post_y) - b0):
+            # No recovery: the elevation is SUSTAINED, not a spike — the
+            # spike test stole a step. Correlated noise does this two
+            # ways: an early noise wander fires the trigger and shapes a
+            # fake peak (probe step-corrnoise seed 20261203 variants:
+            # trigger 14.49, fit 47.25), or a late noise dip fakes the
+            # recovery (seed 20261203: trigger 48.27, fit 50.18). Demote
+            # to step_stable ONLY when the step fit wins the model
+            # comparison, re-anchor tau on the fit, and re-run the
+            # persistence + confirmation checks with the new tau — a
+            # genuine no-change case fails those and stays no_change.
+            # (If the hinge wins instead, the shape is a rise, whose
+            # onset needs the local hinge — out of scope here, stay
+            # no_change as before.)
+            if fs[0] > fh[0] * 1.03:
+                return "no_change", None
+            label = "step_stable"
+            tau = fs[1]
+            kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+            onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
+            post = [y for t, y in zip(ct, cy) if tau + 2.0 <= t <= tau + 25.0]
+            if len(post) < 4:
+                post = [y for t, y in zip(ct, cy) if t > tau][:8]
+            if not post or median(post) - b0 < 0.06:
+                return "no_change", None
+            pre_a = [t for t in at if t < tau]
+            post_a = [t for t in at if t >= tau]
+            if not (len(pre_a) >= 6 and len(post_a) >= 7
+                    and pre_a and post_a
+                    and pre_a[-1] - pre_a[0] >= 10.0
+                    and post_a[-1] - post_a[0] >= 14.0):
+                return "no_change", None
+
+    onset = min(max(onset, ts[0]), ts[-1])
+    return label, round(onset, 4)
+
+
+def process(text):
+    d = json.loads(text)
+    label, onset = classify(d["timestamps"], d["values"])
+    return json.dumps({"label": label, "onset_time": onset},
+                      separators=(",", ":")) + "\n"
+
+
+def main(argv):
+    if len(argv) >= 3:
+        with open(argv[1], "r", encoding="utf-8") as f:
+            out = process(f.read())
+        with open(argv[2], "w", encoding="utf-8") as f:
+            f.write(out)
+        return 0
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(out_dir, exist_ok=True)
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith(".in"):
+            continue
+        stem = name[:-3]
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as f:
+            text = f.read()
+        try:
+            out = process(text)
+        except Exception:
+            out = json.dumps({"label": "no_change", "onset_time": None},
+                             separators=(",", ":")) + "\n"
+        with open(os.path.join(out_dir, stem + ".out"), "w",
+                  encoding="utf-8") as f:
+            f.write(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
