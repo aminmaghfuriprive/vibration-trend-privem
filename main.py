@@ -93,19 +93,96 @@ def classify(ts, vs):
 
     # ---- binned time profile -------------------------------------------
     width = max(3.0, min(10.0, span / 12.0)) if span > 0 else 3.0
-    bins = {}
-    for t, y in zip(ct, cy):
-        b = int((t - ct[0]) // width)
-        bins.setdefault(b, []).append(y)
-    keys = sorted(bins)
-    prof = []
-    for k in keys:
-        if len(bins[k]) >= 2:
-            prof.append((ct[0] + (k + 0.5) * width, median(bins[k]),
-                         len(bins[k])))
-    if len(prof) < 3:  # very sparse: use the whole series as one profile
-        prof = [(ct[0], median(cy), nc)]
+
+    def make_prof(ys):
+        bins = {}
+        for t, y in zip(ct, ys):
+            b = int((t - ct[0]) // width)
+            bins.setdefault(b, []).append(y)
+        pr = []
+        for k in sorted(bins):
+            if len(bins[k]) >= 2:
+                pr.append((ct[0] + (k + 0.5) * width, median(bins[k]),
+                           len(bins[k])))
+        if len(pr) < 3:  # very sparse: use the whole series as one profile
+            pr = [(ct[0], median(ys), nc)]
+        return pr
+
+    prof = make_prof(cy)
     levels = [p[1] for p in prof]
+
+    # ---- normalize alternating operating levels -----------------------
+    # Two recurring operating levels (gap ~0.3-0.5 dex) make the high
+    # blocks look like a change: they inflate b0, fire the onset trigger
+    # at the first high block, and then fail confirmation, so a real
+    # change on top of the levels is lost (probe: step-2lev, rise-2lev,
+    # rise-2lev-strong, 6/6 across two seeds). Detect the alternation in
+    # the profile (several large successive jumps that keep changing
+    # sign — a single step or spike only makes one or two); if present,
+    # estimate the level gap and subtract it from the high-phase
+    # readings, then rebuild the profile from the normalized series.
+    # Phase comes from the interpolated low track (local minima of the
+    # profile), which follows the genuine change, so a high-phase reading
+    # stays high-phase and a low-phase reading stays low-phase even
+    # after a step or during a rise. No alternation -> nothing changes.
+    diffs = [levels[i + 1] - levels[i] for i in range(len(levels) - 1)]
+    big = [d for d in diffs if abs(d) >= 0.18]
+    alts = sum(1 for a, b in zip(big, big[1:]) if (a > 0) != (b > 0))
+    # A second, reading-level detector: consecutive readings (<= 3 days
+    # apart) that jump by >= 0.18 dex. Level boundaries make several such
+    # jumps that keep changing sign; a single step or spike makes one or
+    # two. (The profile detector above can miss the alternation when
+    # random reading placement makes some bins mostly one phase, as in
+    # rise-2lev seed 777: profile diffs only alternate twice, but the
+    # reading jumps alternate four times.)
+    jumps = [cy[i + 1] - cy[i] for i in range(nc - 1)
+             if 0 < ct[i + 1] - ct[i] <= 3.0 and abs(cy[i + 1] - cy[i]) >= 0.18]
+    alts_j = sum(1 for a, b in zip(jumps, jumps[1:]) if (a > 0) != (b > 0))
+    # The median jump must be clearly gap-sized (>= 0.25 dex): a noisy
+    # spike makes several small jumps (~0.2 dex) that alternate, but its
+    # median is below a real level gap (0.34/0.48 dex). (dev-7: five
+    # jumps of 0.19-0.24 dex, median 0.21 — a spike, not levels.)
+    jump_med = median([abs(x) for x in jumps]) if jumps else 0.0
+    if len(levels) >= 6 and ((len(big) >= 4 and alts >= 3)
+                             or (len(jumps) >= 4 and alts_j >= 3
+                                 and jump_med >= 0.25)):
+        low_i = [i for i in range(len(levels))
+                 if (i == 0 or levels[i] <= levels[i - 1])
+                 and (i == len(levels) - 1 or levels[i] <= levels[i + 1])]
+        if len(low_i) >= 3:
+            lt = [prof[i][0] for i in low_i]
+            ll = [levels[i] for i in low_i]
+            lev_max = max(levels)
+
+            def low_track(t):
+                if t <= lt[0]:
+                    return ll[0]
+                if t >= lt[-1]:
+                    if len(lt) >= 2 and lt[-1] > lt[-2]:
+                        s = (ll[-1] - ll[-2]) / (lt[-1] - lt[-2])
+                        return min(ll[-1] + s * (t - lt[-1]), lev_max)
+                    return ll[-1]
+                for j in range(len(lt) - 1):
+                    if lt[j] <= t <= lt[j + 1]:
+                        f = (t - lt[j]) / (lt[j + 1] - lt[j])
+                        return ll[j] + f * (ll[j + 1] - ll[j])
+                return ll[-1]
+
+            d = [cy[j] - low_track(ct[j]) for j in range(nc)]
+            up = [x for x in d if x > 0.15]
+            gap = median(up) if len(up) >= 10 else 0.0
+            if not 0.20 <= gap <= 0.80:
+                gap = median([abs(x) for x in big])
+            # Confirm the two-level structure before touching anything:
+            # a substantial share of readings must sit in the upper
+            # cluster. (A plain step or spike can fake a few large jumps,
+            # but only ~20% of its readings sit above the low track,
+            # versus ~50% for a real two-level series.)
+            if 0.20 <= gap <= 0.80 and len(up) >= 0.25 * nc:
+                cy = [cy[j] - gap if d[j] > gap / 2.0 else cy[j]
+                      for j in range(nc)]
+                prof = make_prof(cy)
+                levels = [p[1] for p in prof]
     # baseline: median of the lowest half of bins (robust to cycle troughs
     # and to a change occupying most of the series), refined to the bins
     # before the first departure bin / biggest jump.
@@ -139,7 +216,6 @@ def classify(ts, vs):
     rpeak = max(roll)
     rpeak_i = roll.index(rpeak)
     rpeak_t = ct[rpeak_i]
-    rend = median(roll[int(nc * 0.8):]) if nc >= 5 else roll[-1]
     depart = (up1 >= 0.08 or up2 >= 0.10 or bend - b0 >= 0.15
               or bpeak - b0 >= 0.20 or rpeak - b0 >= 0.15)
 
@@ -243,13 +319,10 @@ def classify(ts, vs):
 
     # ---- spike? sustained peak level, then recovery toward baseline -----
     # peak_level is the median rolling level around the peak (a single noise
-    # excursion does not count); post_level the median rolling level from 5
-    # days after the peak on; the elevation must last >= 1.5 days (a restart
-    # transient of ~1 day is not a spike).
+    # excursion does not count); the elevation must last >= 1.5 days (a
+    # restart transient of ~1 day is not a spike).
     pk = [r for t, r in zip(ct, roll) if rpeak_t - 2.0 <= t <= rpeak_t + 2.0]
     peak_level = median(pk) if pk else rpeak
-    post_r = [r for t, r in zip(ct, roll) if t >= rpeak_t + 5.0]
-    post_level = median(post_r) if len(post_r) >= 4 else rend
     lo_i = rpeak_i
     while lo_i - 1 >= 0 and roll[lo_i - 1] > b0 + 0.08:
         lo_i -= 1
@@ -257,9 +330,25 @@ def classify(ts, vs):
     while hi_i + 1 < nc and roll[hi_i + 1] > b0 + 0.08:
         hi_i += 1
     elev_days = ct[hi_i] - ct[lo_i] if hi_i > lo_i else 0.0
-    spike = (peak_level - b0 >= 0.12 and elev_days >= 1.5
-             and rpeak_t < ct[0] + 0.85 * span
-             and post_level - b0 < 0.5 * (peak_level - b0))
+    # Recovery, measured at the END of the series: a real spike peaks and
+    # comes back down, so the last readings sit clearly below the peak.
+    # Two conditions, both required:
+    #  (a) it declined by at least 0.12 dex from the peak — more than the
+    #      daily/weekly cycle can fake (cycle amp ~0.05 dex, so a crest-
+    #      to-trough artefact is at most ~0.10 dex); a small step whose
+    #      "peak" is just a cycle crest on a flat plateau declines less.
+    #  (b) the end level sits below 75% of the peak elevation — the
+    #      elevation has fallen by at least a quarter. A rule-C tail stays
+    #      elevated to the last reading (end ~ peak) and fails this.
+    # Together they replace the old 85% peak-position cutoff (which threw
+    # away real spikes peaking in the last 15% of the series) and the old
+    # post-peak median test (which stayed high when the recovery was slow,
+    # and fell back to a baseline-dominated median when the peak was very
+    # late, so a rule-C tail passed it).
+    end_level = median(roll[-3:]) if nc >= 3 else roll[-1]
+    recovered = (peak_level - end_level >= 0.12
+                 and end_level - b0 < 0.75 * (peak_level - b0))
+    spike = (peak_level - b0 >= 0.12 and elev_days >= 1.5 and recovered)
 
     if spike:
         label = "spike_recovery"
@@ -382,7 +471,12 @@ def classify(ts, vs):
         if len(post_y) < 7 or max(post_y) - b0 < 0.12:
             return "no_change", None
         tail = median(post_y[len(post_y) // 2:])
-        if tail - b0 >= 0.5 * (max(post_y) - b0):
+        # the tail must have fallen to below 60% of the peak excursion:
+        # a slow partial recovery still counts (its tail sits well below
+        # the peak), while a step misread as a spike keeps its tail near
+        # the peak. (Was 50%; a late partial spike whose tail is still
+        # ~55% of the peak is a genuine spike, not a step.)
+        if tail - b0 >= 0.6 * (max(post_y) - b0):
             return "no_change", None
 
     onset = min(max(onset, ts[0]), ts[-1])
