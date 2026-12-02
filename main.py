@@ -442,6 +442,23 @@ def classify(ts, vs):
         if k is not None and k + 1 < nc:
             tau = ct[k]
             onset = 0.5 * (ct[k] + ct[k + 1])
+        if (label == "step_stable" and tau is not None
+                and abs(tau - fs[1]) > 7.0):
+            # Cross-check trigger vs step fit: correlated (AR(1)) noise
+            # can wander above the threshold for days and fire the
+            # trigger long before the real step (probe step-corrnoise:
+            # trigger 34.57, fit 51.13, true onset 50.0), while the L1
+            # step fit — computed over the whole departure window — stays
+            # on the real change. When they disagree by more than 7 days
+            # the trigger is the unreliable one: re-anchor tau on the fit.
+            # Scoped to step_stable only (the fit model that defines the
+            # label); rise uses its own local hinge and spike onsets are
+            # left alone. The persistence + confirmation checks below
+            # still have to pass with the new tau, so a bad fit fails
+            # safe to no_change instead of a wrong step.
+            tau = fs[1]
+            kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+            onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
     if tau is None:
         tau = fs[1] if label != "sustained_rise" else fh[1]
         kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
@@ -477,7 +494,37 @@ def classify(ts, vs):
         # the peak. (Was 50%; a late partial spike whose tail is still
         # ~55% of the peak is a genuine spike, not a step.)
         if tail - b0 >= 0.6 * (max(post_y) - b0):
-            return "no_change", None
+            # No recovery: the elevation is SUSTAINED, not a spike — the
+            # spike test stole a step. Correlated noise does this two
+            # ways: an early noise wander fires the trigger and shapes a
+            # fake peak (probe step-corrnoise seed 20261203 variants:
+            # trigger 14.49, fit 47.25), or a late noise dip fakes the
+            # recovery (seed 20261203: trigger 48.27, fit 50.18). Demote
+            # to step_stable ONLY when the step fit wins the model
+            # comparison, re-anchor tau on the fit, and re-run the
+            # persistence + confirmation checks with the new tau — a
+            # genuine no-change case fails those and stays no_change.
+            # (If the hinge wins instead, the shape is a rise, whose
+            # onset needs the local hinge — out of scope here, stay
+            # no_change as before.)
+            if fs[0] > fh[0] * 1.03:
+                return "no_change", None
+            label = "step_stable"
+            tau = fs[1]
+            kk = next((i for i in range(nc) if ct[i] >= tau), nc - 1)
+            onset = ct[kk] if kk == 0 else 0.5 * (ct[kk - 1] + ct[kk])
+            post = [y for t, y in zip(ct, cy) if tau + 2.0 <= t <= tau + 25.0]
+            if len(post) < 4:
+                post = [y for t, y in zip(ct, cy) if t > tau][:8]
+            if not post or median(post) - b0 < 0.06:
+                return "no_change", None
+            pre_a = [t for t in at if t < tau]
+            post_a = [t for t in at if t >= tau]
+            if not (len(pre_a) >= 6 and len(post_a) >= 7
+                    and pre_a and post_a
+                    and pre_a[-1] - pre_a[0] >= 10.0
+                    and post_a[-1] - post_a[0] >= 14.0):
+                return "no_change", None
 
     onset = min(max(onset, ts[0]), ts[-1])
     return label, round(onset, 4)
